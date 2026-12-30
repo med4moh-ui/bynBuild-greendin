@@ -1,0 +1,101 @@
+name: Build APK
+
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Locate Gradle project
+        id: locate
+        run: |
+          f=$(find . -name settings.gradle.kts -not -path "*/build/*" | head -n1)
+          if [ -z "$f" ]; then f=$(find . -name settings.gradle -not -path "*/build/*" | head -n1); fi
+          if [ -z "$f" ]; then
+            echo "::error::settings.gradle.kts not found. Upload the project files themselves, not a folder that contains a ZIP."
+            find . -maxdepth 3 -not -path "./.git/*" | head -50
+            exit 1
+          fi
+          dir=$(dirname "$f")
+          echo "Project directory: $dir"
+          for need in app/build.gradle.kts app/src/main/AndroidManifest.xml; do
+            if [ ! -f "$dir/$need" ]; then echo "::error::Missing $need in $dir"; exit 1; fi
+          done
+          echo "dir=$dir" >> "$GITHUB_OUTPUT"
+
+      - name: Download Cairo font (SIL Open Font License)
+        working-directory: ${{ steps.locate.outputs.dir }}
+        run: |
+          mkdir -p app/src/main/assets/fonts
+          base="https://raw.githubusercontent.com/google/fonts/main/ofl/cairo"
+          curl -fsSL -o app/src/main/assets/fonts/Cairo.ttf "$base/Cairo%5Bslnt,wght%5D.ttf" || true
+          curl -fsSL -o app/src/main/assets/fonts/OFL.txt "$base/OFL.txt" || true
+          if [ -f app/src/main/assets/fonts/Cairo.ttf ] && [ "$(stat -c%s app/src/main/assets/fonts/Cairo.ttf)" -lt 100000 ]; then
+            echo "Cairo download looks invalid; removing"
+            rm -f app/src/main/assets/fonts/Cairo.ttf
+          fi
+          ls -la app/src/main/assets/fonts
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.11"
+
+      - name: Build debug APK
+        shell: bash
+        working-directory: ${{ steps.locate.outputs.dir }}
+        run: gradle :app:assembleDebug --no-daemon --console=plain --stacktrace 2>&1 | tee build-debug.log
+
+      - name: Summarize build errors
+        if: failure()
+        shell: bash
+        working-directory: ${{ steps.locate.outputs.dir }}
+        run: |
+          [ -f build-debug.log ] || exit 0
+          {
+            echo "### Build errors"
+            echo '```'
+            grep -hE "^e: |error:|What went wrong|Execution failed|> Task .* FAILED" build-debug.log | head -40 || true
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          grep -hE "^e: " build-debug.log | head -20 | while read -r l; do echo "::error::$l"; done || true
+
+      - name: Unit tests (non-blocking)
+        shell: bash
+        working-directory: ${{ steps.locate.outputs.dir }}
+        continue-on-error: true
+        run: gradle :app:testDebugUnitTest --no-daemon --console=plain 2>&1 | tee test.log
+
+      - name: Build optimized release APK (fast)
+        working-directory: ${{ steps.locate.outputs.dir }}
+        run: gradle :app:assembleRelease --no-daemon --stacktrace
+        continue-on-error: true
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: DebtLedger-RELEASE-fast
+          path: ${{ steps.locate.outputs.dir }}/app/build/outputs/apk/release/*.apk
+          if-no-files-found: warn
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: DebtLedger-APK
+          path: ${{ steps.locate.outputs.dir }}/app/build/outputs/apk/debug/*.apk
+          if-no-files-found: error
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: build-logs
+          path: |
+            ${{ steps.locate.outputs.dir }}/*.log
+            ${{ steps.locate.outputs.dir }}/app/build/reports
+          if-no-files-found: ignore
